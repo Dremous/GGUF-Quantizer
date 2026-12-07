@@ -129,6 +129,7 @@ class Job:
         "id", "upload_path", "source_name", "source_size", "quant_type",
         "output_filename", "output_path", "state", "progress", "log",
         "error", "created_at", "finished_at", "_proc", "_lock",
+        "_cancel_requested", "_src_released",
     )
 
     def __init__(self, job_id: str, upload_path: Path, source_name: str,
@@ -149,6 +150,8 @@ class Job:
         self.finished_at: float | None = None
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
+        self._cancel_requested = False
+        self._src_released = False
 
     # -- 线程安全的日志访问 --
     def append_log(self, line: str) -> None:
@@ -175,30 +178,45 @@ class Job:
                 self.progress = 100 if state == JobState.DONE else self.progress
 
     def request_cancel(self) -> None:
-        proc = self._proc
+        """请求取消：先落取消标记，再终止进程，避免与正常完成互相覆盖状态。"""
+        proc = None
+        with self._lock:
+            self._cancel_requested = True
+            proc = self._proc
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
                 pass
 
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_requested
+
 
 class JobManager:
     """作业注册表 + 并发上限控制。"""
 
     def __init__(self, upload_dir: Path, output_dir: Path,
-                 binary: str = "llama-quantize", max_concurrent: int = 1):
+                 binary: str = "llama-quantize", max_concurrent: int = 1,
+                 jobs_ttl_seconds: float = 12 * 3600):
         self.upload_dir = upload_dir
         self.output_dir = output_dir
         self.binary = binary
         self.max_concurrent = max_concurrent
+        self.jobs_ttl_seconds = jobs_ttl_seconds
         self._jobs: dict[str, Job] = {}
         self._sem = threading.Semaphore(max_concurrent)
         self._lock = threading.Lock()
+        # 源上传文件引用计数：同一 upload 可被多个作业共用，
+        # 只有最后一个使用它的作业结束后才删除，避免排队作业找不到源文件。
+        self._src_refs: dict[Path, int] = {}
+        self._last_prune = 0.0
 
     def register(self, job: Job) -> None:
         with self._lock:
             self._jobs[job.id] = job
+            self._src_refs[job.upload_path] = self._src_refs.get(job.upload_path, 0) + 1
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
@@ -211,7 +229,53 @@ class JobManager:
     def remove(self, job_id: str) -> None:
         """从注册表移除作业（文件已由调用方删除）。"""
         with self._lock:
-            self._jobs.pop(job_id, None)
+            job = self._jobs.pop(job_id, None)
+        if job is not None:
+            self.release_source_for_job(job)
+
+    def is_source_in_use(self, path: Path) -> bool:
+        """该上传文件是否仍被未结束的作业引用（用于阻止误删运行中的源文件）。"""
+        with self._lock:
+            return self._src_refs.get(path, 0) > 0
+
+    def prune_expired_jobs(self) -> int:
+        """回收已结束作业的内存记录（避免长时间运行后作业表无限增长）。"""
+        now = time.time()
+        if now - self._last_prune < 60:      # 节流，避免高频轮询反复遍历
+            return 0
+        self._last_prune = now
+        ttl = self.jobs_ttl_seconds
+        stale_jobs: list[Job] = []
+        with self._lock:
+            for job in self._jobs.values():
+                if job.finished_at and now - job.finished_at > ttl:
+                    stale_jobs.append(job)
+            for job in stale_jobs:
+                self._jobs.pop(job.id, None)
+        # 锁外归还未释放的源文件引用，避免上传文件被永久占用
+        for job in stale_jobs:
+            self.release_source_for_job(job)
+        return len(stale_jobs)
+
+    def release_source_for_job(self, job: Job) -> bool:
+        """幂等地释放某个作业持有的源文件引用，返回是否已无作业使用。"""
+        with self._lock:
+            if job._src_released:
+                return self._src_refs.get(job.upload_path, 0) == 0
+            job._src_released = True
+        return self._release_source(job.upload_path)
+
+    def _release_source(self, path: Path) -> bool:
+        """归还源文件引用，返回是否已无作业使用（True 表示可安全删除）。"""
+        with self._lock:
+            n = self._src_refs.get(path, 0)
+            if n <= 0:
+                return True
+            if n == 1:
+                self._src_refs.pop(path, None)
+                return True
+            self._src_refs[path] = n - 1
+            return False
 
     def start(self, job: Job) -> None:
         """启动作业：立即排队，交给线程池执行。"""
@@ -222,16 +286,23 @@ class JobManager:
 
     def _run_wrapper(self, job: Job) -> None:
         with self._sem:
-            if job.state == JobState.CANCELLED:
+            if job.cancel_requested or job.state == JobState.CANCELLED:
+                job.set_state(JobState.CANCELLED)
+                self._cleanup_after_job(job)
                 return
             try:
                 self._check_space(job)
                 job.set_state(JobState.RUNNING, progress=0)
                 self._run_quantize(job)
             except (QuantizeError, OSError) as exc:
-                job.set_state(JobState.ERROR, error=str(exc))
-                job.append_log(f"[error] {exc}")
-                logger.exception("quantization failed for job %s", job.id)
+                if job.cancel_requested:
+                    # 取消导致的进程非零退出不算错误，按取消收尾
+                    job.append_log("作业已被取消。")
+                    job.set_state(JobState.CANCELLED)
+                else:
+                    job.set_state(JobState.ERROR, error=str(exc))
+                    job.append_log(f"[error] {exc}")
+                    logger.exception("quantization failed for job %s", job.id)
             except Exception as exc:  # noqa: BLE001 - 兜底，避免线程静默死亡
                 job.set_state(JobState.ERROR, error=f"内部错误: {exc}")
                 job.append_log(f"[error] 内部错误: {exc}")
@@ -240,7 +311,10 @@ class JobManager:
                 self._cleanup_after_job(job)
 
     def _check_space(self, job: Job) -> None:
-        need = int(job.source_size * _space_factor(job.quant_type)) + (256 << 20)
+        # 估算 + 余量：小模型/大词表模型的实际比例会明显高于经验值，
+        # 因此额外留出 max(512 MiB, 8%) 的缓冲，避免量化到最后磁盘写满。
+        estimate = int(job.source_size * _space_factor(job.quant_type))
+        need = estimate + max(512 << 20, int(estimate * 0.08))
         free = free_bytes(self.output_dir)
         if free < need:
             raise QuantizeError(
@@ -275,10 +349,14 @@ class JobManager:
         tensor_re = re.compile(r"quantizing\s+(\S+)\s+to\s+(\S+)", re.IGNORECASE)
         # llama-quantize 输出里可能带有进度百分比（不同版本格式不一），兼容匹配
         pct_re = re.compile(r"(\d{1,3})\s*%")
+        tail: list[str] = []          # 保留最近若干行，用于把失败原因解释给用户
 
         for line in proc.stdout:
             line = line.rstrip("\n")
             job.append_log(line)
+            tail.append(line)
+            if len(tail) > 40:
+                del tail[:-40]
 
             m = tensor_re.search(line)
             if m:
@@ -294,18 +372,16 @@ class JobManager:
         ret = proc.wait()
         job._proc = None
 
-        if job.state == JobState.CANCELLED:
+        if job.cancel_requested or job.state == JobState.CANCELLED:
             job.append_log("作业已被取消。")
+            self._discard_output(job)     # 清理半成品，避免占用磁盘
+            job.set_state(JobState.CANCELLED)
             return
 
         if ret != 0:
             # 已量化的文件若残缺则删除，避免下载到坏文件
-            if job.output_path.exists():
-                try:
-                    job.output_path.unlink()
-                except OSError:
-                    pass
-            raise QuantizeError(f"量化进程退出码 {ret}，请查看上方日志。")
+            self._discard_output(job)
+            raise QuantizeError(self._explain_failure(ret, tail))
 
         if not job.output_path.exists():
             raise QuantizeError("量化完成但未找到输出文件。")
@@ -314,8 +390,38 @@ class JobManager:
         size = job.output_path.stat().st_size
         job.append_log(f"完成：{job.output_filename} ({size / (1 << 30):.2f} GiB)")
 
+    @staticmethod
+    def _explain_failure(ret: int, tail: list[str]) -> str:
+        """把 llama-quantize 的典型失败原因翻译成用户能直接处理的提示。"""
+        low = "\n".join(tail).lower()
+        for line in tail:
+            if "not divisible by" in line.lower():
+                return (
+                    f"该模型的张量维度不满足所选类型的对齐要求：{' '.join(line.split())[:120]}。"
+                    "低位宽类型要求 ncols 为 128/256 的倍数；"
+                    "请改用 q4_0 / q4_1 / q8_0 等经典量化类型，或换用维度更大的模型。"
+                )
+        if "invalid ftype" in low:
+            return "llama-quantize 无法识别该量化类型（与 build 版本不匹配），请升级镜像。"
+        if "failed to allocate" in low or "out of memory" in low:
+            return "内存不足：量化过程中分配失败。请换用位宽更大的类型或增加容器内存限制。"
+        if "only supported for" in low or "not supported for type" in low:
+            return "该量化类型不适用于此模型（例如三值/MoE 类型需要对应的模型结构）。"
+        return f"量化进程退出码 {ret}，请查看上方日志获取 llama-quantize 的原始报错。"
+
+    @staticmethod
+    def _discard_output(job: Job) -> None:
+        try:
+            if job.output_path.exists():
+                job.output_path.unlink()
+        except OSError:
+            logger.warning("failed to remove output %s", job.output_path)
+
     def _cleanup_after_job(self, job: Job) -> None:
-        """作业结束后删除源上传文件，仅保留量化结果。"""
+        """作业结束后释放源文件引用；仅当没有其它作业共用时才删除上传文件。"""
+        if not self.release_source_for_job(job):
+            job.append_log("源文件仍被其它作业使用，暂不删除。")
+            return
         try:
             if job.upload_path.exists():
                 job.upload_path.unlink()
@@ -323,8 +429,12 @@ class JobManager:
             logger.warning("failed to remove upload %s", job.upload_path)
 
 
-def sanitize_output_name(name: str, default_stem: str) -> str:
-    """清洗用户提供的输出文件名：仅保留安全字符，强制 .gguf 后缀。"""
+def sanitize_output_name(name: str, default_stem: str, max_len: int = 120) -> str:
+    """清洗用户提供的输出文件名：仅保留安全字符，强制 .gguf 后缀，并限制长度。
+
+    Linux 单文件名上限 255 字节；这里按 120 字符截断（含 UTF-8 多字节也安全），
+    避免超长名字在写盘时抛 ENAMETOOLONG。
+    """
     name = name.strip()
     # 去掉路径分隔符与危险字符
     safe = re.sub(r"[^\w.\-]", "_", name)
@@ -333,7 +443,15 @@ def sanitize_output_name(name: str, default_stem: str) -> str:
         safe = default_stem
     if not safe.lower().endswith(".gguf"):
         safe += ".gguf"
-    return safe
+    suffix = ".gguf"
+    stem = safe[:-len(suffix)]
+    if len(stem) > max_len:
+        stem = stem[:max_len].rstrip("._")
+    if not stem:
+        stem = default_stem[:-len(suffix)] if default_stem.lower().endswith(suffix) else default_stem
+        stem = stem[:max_len].rstrip("._") or "model"
+    return stem + suffix
+
 
 
 def generate_output_filename(stem: str, quant_type: str) -> str:

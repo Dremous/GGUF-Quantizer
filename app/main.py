@@ -96,12 +96,18 @@ app.mount("/assets", StaticFiles(directory=str(WEB_DIST / "assets")), name="asse
 # 工具函数
 # ---------------------------------------------------------------------------
 def _require_quant_type(quant_type: str) -> str:
-    if quant_type not in QUANT_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"不支持的量化类型: {quant_type!r}。可选: {', '.join(QUANT_TYPES)}",
-        )
-    return quant_type
+    """校验量化类型：允许大小写混写（llama-quantize 本身不区分大小写）。"""
+    q = (quant_type or "").strip()
+    if q in QUANT_TYPES:
+        return q
+    for name in QUANT_TYPES:              # 大小写不敏感匹配到规范名
+        if name.lower() == q.lower():
+            return name
+    raise HTTPException(
+        status_code=400,
+        detail=f"不支持的量化类型: {quant_type!r}。可选: {', '.join(QUANT_TYPES)}",
+    )
+
 
 
 def _validate_gguf(path: Path) -> None:
@@ -130,6 +136,8 @@ def _cleanup_expired() -> None:
     now = time.time()
     for f in UPLOAD_DIR.glob("*.gguf"):
         try:
+            if manager.is_source_in_use(f):   # 被作业引用的源文件不能删
+                continue
             if now - f.stat().st_mtime > CLEANUP_HOURS * 3600:
                 f.unlink()
         except OSError:
@@ -142,6 +150,8 @@ def _cleanup_expired() -> None:
                     f.unlink()
             except OSError:
                 pass
+    # 回收已结束作业的内存记录（避免长时间运行后作业表无限增长）
+    manager.prune_expired_jobs()
 
 
 # ---------------------------------------------------------------------------
@@ -276,8 +286,9 @@ def cancel_job(job_id: str) -> JSONResponse:
     job = _get_job_or_404(job_id)
     if job.state in ("queued", "running"):
         job.request_cancel()
-        if job.state == "queued":
-            job.set_state("cancelled")
+        # 立即把状态置为 cancelled，避免收尾路径把它误记为 error
+        job.set_state("cancelled")
+        job.append_log("收到取消请求，正在终止量化进程。")
         return JSONResponse(content={"id": job.id, "status": "cancelling"})
     return JSONResponse(content={"id": job.id, "status": job.state})
 
@@ -288,13 +299,19 @@ def delete_job_files(job_id: str) -> JSONResponse:
     if job.state in ("queued", "running"):
         raise HTTPException(status_code=409, detail="作业进行中，请先取消再清理")
 
-    # 删除量化结果与可能残留的源上传文件，累计释放空间
+    # 删除量化结果；源上传文件要先归还引用，确认没有其它作业共用后才删
     freed = 0
-    for p in (job.output_path, job.upload_path):
+    try:
+        if job.output_path.exists():
+            freed += job.output_path.stat().st_size
+            job.output_path.unlink()
+    except OSError:
+        pass
+    if manager.release_source_for_job(job):
         try:
-            if p.exists():
-                freed += p.stat().st_size
-                p.unlink()
+            if job.upload_path.exists():
+                freed += job.upload_path.stat().st_size
+                job.upload_path.unlink()
         except OSError:
             pass
 
@@ -319,6 +336,8 @@ def download_job(job_id: str) -> FileResponse:
 @app.post("/api/uploads/{upload_id}/delete")
 def delete_upload(upload_id: str) -> JSONResponse:
     src = UPLOAD_DIR / f"{upload_id}.gguf"
+    if manager.is_source_in_use(src):
+        raise HTTPException(status_code=409, detail="该文件正被作业使用，无法删除")
     if src.exists():
         src.unlink(missing_ok=True)
     return JSONResponse(content={"deleted": True})

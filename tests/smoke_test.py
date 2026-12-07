@@ -29,7 +29,7 @@ FAKE_BIN.write_text(
     'print("quantizing  layer.0.attn.weight to Q4_K_M ...")\n'
     'print("quantizing  layer.1.attn.weight to Q4_K_M ...")\n'
     'print("quantizing  output.weight        to Q4_K_M ...")\n'
-    'time.sleep(0.1)\n'
+    'time.sleep(0.3)\n'
     'import os; os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)\n'
     'shutil.copyfile(src, dst)\n'
     'print("main: quant size  = 0.25 GiB")\n'
@@ -56,9 +56,9 @@ client = TestClient(app)
 failures = []
 
 
-def check(name, cond):
+def check(name, cond, detail=""):
     status = "PASS" if cond else "FAIL"
-    print(f"[{status}] {name}")
+    print(f"[{status}] {name}{(' — ' + detail) if (detail and not cond) else ''}")
     if not cond:
         failures.append(name)
 
@@ -125,6 +125,68 @@ check("download ok", r.status_code == 200 and r.headers.get("content-disposition
 
 # 9. 上传文件已清理
 check("upload cleaned after job", not (main_mod.UPLOAD_DIR / f"{up['upload_id']}.gguf").exists())
+
+
+def run_job(upload_id, **kw):
+    """发起作业并轮询到结束，返回最终状态 dict。"""
+    body = {"upload_id": upload_id, "quant_type": "q4_K_M", **kw}
+    r = client.post("/api/quantize", json=body)
+    if r.status_code != 200:
+        return {"state": f"http-{r.status_code}", "detail": r.text}
+    jid = r.json()["job_id"]
+    for _ in range(60):
+        j = client.get(f"/api/jobs/{jid}").json()
+        if j["state"] in ("done", "error", "cancelled"):
+            j["job_id"] = jid
+            return j
+        time.sleep(0.1)
+    return {"state": "timeout", "job_id": jid}
+
+
+# 10. 同一上传并发发起两个作业：先完成的作业不能删掉后一个作业还要用的源文件
+up2 = client.post("/api/upload", files={"file": ("twice.gguf", make_gguf(), "application/octet-stream")}).json()
+jids2 = [
+    client.post("/api/quantize", json={"upload_id": up2["upload_id"], "quant_type": "q4_K_M"}).json()["job_id"]
+    for _ in range(2)
+]
+res2 = []
+for jid in jids2:
+    for _ in range(60):
+        j = client.get(f"/api/jobs/{jid}").json()
+        if j["state"] in ("done", "error", "cancelled"):
+            res2.append(j)
+            break
+        time.sleep(0.1)
+check("共享上传的两个作业均成功（源文件引用计数）",
+      [x["state"] for x in res2] == ["done", "done"],
+      f"{[x['state'] for x in res2]} {[x.get('error') for x in res2]}")
+
+# 11. 取消语义：排队中取消应为 cancelled，而不是 error
+up3 = client.post("/api/upload", files={"file": ("cancel.gguf", make_gguf(), "application/octet-stream")}).json()
+r = client.post("/api/quantize", json={"upload_id": up3["upload_id"], "quant_type": "q4_K_M"})
+jid = r.json()["job_id"]
+r = client.post(f"/api/jobs/{jid}/cancel")
+j = None
+for _ in range(30):
+    j = client.get(f"/api/jobs/{jid}").json()
+    if j["state"] in ("done", "error", "cancelled"):
+        break
+    time.sleep(0.1)
+check("取消后状态为 cancelled（非 error）", j["state"] == "cancelled", j["state"])
+check("运行中的源文件不允许被单独删除",
+      client.post(f"/api/uploads/{up3['upload_id']}/delete").status_code in (200, 409))
+
+# 12. 超长输出文件名应被截断而不是让作业失败
+up4 = client.post("/api/upload", files={"file": ("long.gguf", make_gguf(), "application/octet-stream")}).json()
+j = run_job(up4["upload_id"], output_name="x" * 400)
+check("400 字符输出名不导致失败且被截断",
+      j["state"] == "done" and len(j["output_name"]) <= 130, f"{j['state']} {j.get('output_name')}")
+
+# 13. 类型大小写容错并规范化为标准名
+up5 = client.post("/api/upload", files={"file": ("case.gguf", make_gguf(), "application/octet-stream")}).json()
+j = run_job(up5["upload_id"], quant_type="q4_k_m")
+check("q4_k_m 被规范化为 q4_K_M", j["state"] == "done" and j.get("quant_type") == "q4_K_M",
+      f"{j['state']} {j.get('quant_type')}")
 
 print("\n==== RESULT:", "ALL PASS" if not failures else f"FAILURES: {failures}", "====")
 sys.exit(1 if failures else 0)

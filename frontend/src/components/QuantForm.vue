@@ -15,6 +15,21 @@ const outputName = ref('')
 const currentType = computed(() => props.types?.types?.[typeSelect.value])
 const currentGroup = computed(() => props.types?.groups?.[currentType.value?.[1]] || '')
 
+// 按分组整理选项，供 <optgroup> 渲染（不能在同一元素上混用 v-for / v-if）
+const groupedTypes = computed(() => {
+  const groups = props.types?.groups || {}
+  const types = props.types?.types || {}
+  return Object.entries(groups)
+    .map(([gid, label]) => ({
+      gid,
+      label,
+      items: Object.entries(types)
+        .filter(([, info]) => info[1] === gid)
+        .map(([name, info]) => ({ name, desc: info[0], rec: info[2] })),
+    }))
+    .filter((g) => g.items.length > 0)
+})
+
 function defaultName() {
   const stem = (props.upload?.filename || 'model').replace(/\.gguf$/i, '')
   return `${stem}-${typeSelect.value}.gguf`
@@ -48,14 +63,9 @@ function start() {
           v-model="typeSelect"
           class="gg-input w-full rounded-xl px-3.5 py-2.5 text-sm text-slate-100"
         >
-          <optgroup v-for="(label, gid) in types.groups" :key="gid" :label="label">
-            <option
-              v-for="([desc, grp, rec], name) in types.types"
-              v-show="grp === gid"
-              :key="name"
-              :value="name"
-            >
-              {{ name }}{{ rec ? ' ★' : '' }}
+          <optgroup v-for="g in groupedTypes" :key="g.gid" :label="g.label">
+            <option v-for="it in g.items" :key="it.name" :value="it.name">
+              {{ it.name }}{{ it.rec ? ' ★' : '' }}
             </option>
           </optgroup>
         </select>
