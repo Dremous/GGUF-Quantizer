@@ -182,7 +182,16 @@ j = run_job(up4["upload_id"], output_name="x" * 400)
 check("400 字符输出名不导致失败且被截断",
       j["state"] == "done" and len(j["output_name"]) <= 130, f"{j['state']} {j.get('output_name')}")
 
-# 13. 类型大小写容错并规范化为标准名
+# 13. 路径穿越：upload_id 直接拼路径，必须只接受 32 位 hex
+import os as _os
+open("/tmp/traversal-probe.gguf", "wb").write(make_gguf())
+for uid in ["/tmp/traversal-probe", "../../../../../../tmp/traversal-probe",
+            "a" * 5000, "A" * 32, "../", "0" * 31]:
+    r = client.post("/api/quantize", json={"upload_id": uid, "quant_type": "q4_K_M"})
+    check(f"穿越 upload_id {uid[:14]!r} 应 400", r.status_code == 400, str(r.status_code))
+check("穿越接口未删除/读取外部文件", _os.path.exists("/tmp/traversal-probe.gguf"))
+
+# 14. 类型大小写容错并规范化为标准名
 up5 = client.post("/api/upload", files={"file": ("case.gguf", make_gguf(), "application/octet-stream")}).json()
 j = run_job(up5["upload_id"], quant_type="q4_k_m")
 check("q4_k_m 被规范化为 q4_K_M", j["state"] == "done" and j.get("quant_type") == "q4_K_M",

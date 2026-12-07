@@ -8,6 +8,7 @@ services:
         # APP_VERSION: 20261103   # 可选，构建时注入版本号
     image: gguf-quantizer:latest
     container_name: gguf-quantizer
+    init: true                 # 用 tini 做 PID 1：正确转发 SIGTERM、回收僵尸子进程
     ports:
       - "8000:8000"
     environment:

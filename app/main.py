@@ -15,7 +15,9 @@ API 概览：
 
 from __future__ import annotations
 
+import errno
 import os
+import re
 import shutil
 import time
 import uuid
@@ -109,6 +111,31 @@ def _require_quant_type(quant_type: str) -> str:
     )
 
 
+_UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _require_upload_id(upload_id: str) -> str:
+    """校验上传 ID 必须是 uuid4().hex（32 位小写十六进制）。
+
+    该值会直接拼进文件路径，若不校验可构造 "/tmp/x" 之类绝对路径读写任意文件。
+    """
+    if not _UPLOAD_ID_RE.match(upload_id or ""):
+        raise HTTPException(status_code=400, detail="upload_id 格式无效")
+    return upload_id
+
+
+def _upload_path(upload_id: str) -> Path:
+    """由已校验的 upload_id 得到上传文件路径（再做一次目录归属检查）。"""
+    src = UPLOAD_DIR / f"{upload_id}.gguf"
+    try:
+        resolved_parent = src.resolve().parent
+    except OSError:
+        raise HTTPException(status_code=400, detail="upload_id 格式无效")
+    if resolved_parent != UPLOAD_DIR.resolve():
+        raise HTTPException(status_code=400, detail="upload_id 格式无效")
+    return src
+
+
 
 def _validate_gguf(path: Path) -> None:
     """校验文件为合法 GGUF（魔数 GGUF）。"""
@@ -185,6 +212,8 @@ def list_quant_types() -> dict:
 async def upload_file(file: UploadFile = File(...)) -> JSONResponse:
     if not file.filename or not file.filename.lower().endswith(".gguf"):
         raise HTTPException(status_code=400, detail="仅接受 .gguf 文件")
+    if len(file.filename) > 255:          # 仅用于回显，过长无意义且会污染日志
+        raise HTTPException(status_code=400, detail="文件名过长（最多 255 字符）")
 
     upload_id = uuid.uuid4().hex
     dest = UPLOAD_DIR / f"{upload_id}.gguf"
@@ -208,6 +237,11 @@ async def upload_file(file: UploadFile = File(...)) -> JSONResponse:
         raise
     except OSError as exc:
         dest.unlink(missing_ok=True)
+        if exc.errno == errno.ENOSPC:
+            raise HTTPException(
+                status_code=507,
+                detail="磁盘空间不足，上传已中断。请清理磁盘或调低上传大小后重试。",
+            )
         raise HTTPException(status_code=500, detail=f"保存上传文件失败: {exc}")
 
     try:
@@ -236,8 +270,13 @@ class QuantizeRequest(BaseModel):
 @app.post("/api/quantize")
 def quantize(req: QuantizeRequest) -> JSONResponse:
     quant_type = _require_quant_type(req.quant_type)
-    src = UPLOAD_DIR / f"{req.upload_id}.gguf"
-    if not src.exists():
+    upload_id = _require_upload_id(req.upload_id)
+    src = _upload_path(upload_id)
+    try:
+        exists = src.exists()
+    except OSError:
+        raise HTTPException(status_code=400, detail="upload_id 格式无效")
+    if not exists:
         raise HTTPException(
             status_code=404, detail="上传文件不存在或已过期，请重新上传"
         )
@@ -335,7 +374,8 @@ def download_job(job_id: str) -> FileResponse:
 
 @app.post("/api/uploads/{upload_id}/delete")
 def delete_upload(upload_id: str) -> JSONResponse:
-    src = UPLOAD_DIR / f"{upload_id}.gguf"
+    upload_id = _require_upload_id(upload_id)
+    src = _upload_path(upload_id)
     if manager.is_source_in_use(src):
         raise HTTPException(status_code=409, detail="该文件正被作业使用，无法删除")
     if src.exists():
