@@ -16,6 +16,7 @@ API 概览：
 from __future__ import annotations
 
 import errno
+import json
 import os
 import re
 import shutil
@@ -23,10 +24,10 @@ import time
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from starlette.requests import ClientDisconnect
 
 from quantizer import (
     DEFAULT_QUANT_TYPE,
@@ -49,6 +50,8 @@ QUANT_BINARY = os.environ.get("QUANT_BINARY", "llama-quantize")
 # 单个上传文件上限：默认 100 GiB（102400 MB）；设为 0 表示不限制，仅受磁盘空间约束
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "102400")) * 1024 * 1024
 CLEANUP_HOURS = float(os.environ.get("CLEANUP_HOURS", "12"))
+# JSON 接口（非上传）单个请求体上限：量化请求本身只有几百字节，64 KiB 足够
+JSON_BODY_LIMIT_BYTES = int(os.environ.get("JSON_BODY_LIMIT_KB", "64")) * 1024
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 # llama.cpp 版本：构建时把解析到的 bXXXX 发布标签写入该文件，供“关于”弹窗展示
 LLAMA_RELEASE_FILE = os.environ.get("LLAMA_RELEASE_FILE", "/opt/llama/RELEASE")
@@ -89,6 +92,22 @@ app = FastAPI(
 )
 
 manager = JobManager(UPLOAD_DIR, OUTPUT_DIR, binary=QUANT_BINARY)
+
+@app.on_event("startup")
+def _startup_cleanup_orphans() -> None:
+    """重启后清理上一轮进程遗留的上传/输出文件（作业状态不持久化）。"""
+    removed = manager.cleanup_orphans()
+    if removed:
+        print(f"[startup] 已清理 {removed} 个无归属残留文件", flush=True)
+
+
+@app.on_event("shutdown")
+def _shutdown_cleanup() -> None:
+    """容器 stop/restart 时终止量化子进程并删除半成品，避免垃圾累积。"""
+    removed = manager.shutdown_cleanup()
+    if removed:
+        print(f"[shutdown] 已清理 {removed} 个未完成的输出文件", flush=True)
+
 
 # 前端静态资源（Vue/Vite 构建产物）
 app.mount("/assets", StaticFiles(directory=str(WEB_DIST / "assets")), name="assets")
@@ -135,6 +154,46 @@ def _upload_path(upload_id: str) -> Path:
         raise HTTPException(status_code=400, detail="upload_id 格式无效")
     return src
 
+
+
+async def _read_json_object(request: Request) -> dict:
+    """读取 JSON 请求体：限制大小、拒绝深嵌套，避免 JSON bomb 撑爆内存或日志。
+
+    - 先看 Content-Length，超限直接 413，不进入解析；
+    - chunked 无 Content-Length 时边读边计数，同样 413；
+    - json.loads 抛出 RecursionError（深度炸弹）时转成 400，而不是 500 + 打印整段 payload。
+    """
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        if not cl.isdigit():
+            raise HTTPException(status_code=400, detail="Content-Length 无效")
+        if int(cl) > JSON_BODY_LIMIT_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"请求体超过 {JSON_BODY_LIMIT_BYTES // 1024} KB 上限",
+            )
+    buf = bytearray()
+    try:
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > JSON_BODY_LIMIT_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"请求体超过 {JSON_BODY_LIMIT_BYTES // 1024} KB 上限",
+                )
+    except ClientDisconnect:
+        raise HTTPException(status_code=400, detail="客户端在发送请求体时断开")
+    if not buf:
+        raise HTTPException(status_code=400, detail="缺少请求体")
+    try:
+        data = json.loads(bytes(buf))
+    except RecursionError:
+        raise HTTPException(status_code=400, detail="JSON 嵌套层级过深")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    return data
 
 
 def _validate_gguf(path: Path) -> None:
@@ -235,6 +294,10 @@ async def upload_file(file: UploadFile = File(...)) -> JSONResponse:
     except HTTPException:
         dest.unlink(missing_ok=True)
         raise
+    except ClientDisconnect:
+        # 上传中途断开：清掉已经落盘的半截文件，否则会留下永不回收的垃圾
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="客户端在发送文件时断开")
     except OSError as exc:
         dest.unlink(missing_ok=True)
         if exc.errno == errno.ENOSPC:
@@ -260,17 +323,25 @@ async def upload_file(file: UploadFile = File(...)) -> JSONResponse:
     )
 
 
-class QuantizeRequest(BaseModel):
-    upload_id: str
-    quant_type: str = DEFAULT_QUANT_TYPE
-    output_name: str | None = None
-    source_name: str | None = None
+def _require_str(data: dict, key: str, default=None) -> str | None:
+    val = data.get(key, default)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise HTTPException(status_code=400, detail=f"{key} 必须是字符串")
+    return val
 
 
 @app.post("/api/quantize")
-def quantize(req: QuantizeRequest) -> JSONResponse:
-    quant_type = _require_quant_type(req.quant_type)
-    upload_id = _require_upload_id(req.upload_id)
+async def quantize(request: Request) -> JSONResponse:
+    data = await _read_json_object(request)
+    upload_id = _require_str(data, "upload_id") or ""
+    quant_type = _require_str(data, "quant_type", DEFAULT_QUANT_TYPE) or DEFAULT_QUANT_TYPE
+    output_name_req = _require_str(data, "output_name")
+    source_name = _require_str(data, "source_name")
+
+    quant_type = _require_quant_type(quant_type)
+    upload_id = _require_upload_id(upload_id)
     src = _upload_path(upload_id)
     try:
         exists = src.exists()
@@ -283,14 +354,14 @@ def quantize(req: QuantizeRequest) -> JSONResponse:
 
     stem = src.stem.replace("upload-", "")
     output_name = sanitize_output_name(
-        req.output_name or generate_output_filename(stem, quant_type),
+        output_name_req or generate_output_filename(stem, quant_type),
         generate_output_filename(stem, quant_type),
     )
 
     job = Job(
         job_id=uuid.uuid4().hex,
         upload_path=src,
-        source_name=req.source_name or src.name,
+        source_name=source_name or src.name,
         source_size=src.stat().st_size,
         quant_type=quant_type,
         output_filename=output_name,

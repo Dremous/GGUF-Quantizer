@@ -197,5 +197,26 @@ j = run_job(up5["upload_id"], quant_type="q4_k_m")
 check("q4_k_m 被规范化为 q4_K_M", j["state"] == "done" and j.get("quant_type") == "q4_K_M",
       f"{j['state']} {j.get('quant_type')}")
 
+# 15. JSON 请求体防护：深嵌套 / 超大 / 畸形都不能是 500
+deep = "[" * 15000 + "]" * 15000
+r = client.post("/api/quantize", content=deep, headers={"Content-Type": "application/json"})
+check("深嵌套 JSON 不返回 500", r.status_code in (400, 413), str(r.status_code))
+big = '{"upload_id":"' + "a" * 32 + '","quant_type":"q4_K_M","pad":"' + "b" * 200_000 + '"}'
+r = client.post("/api/quantize", content=big, headers={"Content-Type": "application/json"})
+check("超大 JSON 请求体返回 413", r.status_code == 413, str(r.status_code))
+for bad in ['{"upload_id":', "not json at all", "[]", '"a"']:
+    r = client.post("/api/quantize", content=bad, headers={"Content-Type": "application/json"})
+    check(f"畸形 JSON {bad[:12]!r} 应为 4xx", 400 <= r.status_code < 500, str(r.status_code))
+
+# 16. 重启后残留文件清理（作业状态只在内存里，旧文件必须由启动 GC 收走）
+from quantizer import JobManager  # noqa: E402
+orphan_dir = ROOT / "data-test" / "orphan-check"
+orphan_dir.mkdir(parents=True, exist_ok=True)
+old = orphan_dir / ("f" * 32 + ".gguf")
+old.write_bytes(make_gguf())
+_os.utime(old, (time.time() - 3600, time.time() - 3600))
+m = JobManager(orphan_dir, orphan_dir)
+check("启动 GC 清理超过 60s 的孤儿文件", m.cleanup_orphans() == 1 and not old.exists())
+
 print("\n==== RESULT:", "ALL PASS" if not failures else f"FAILURES: {failures}", "====")
 sys.exit(1 if failures else 0)

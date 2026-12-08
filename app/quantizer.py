@@ -257,6 +257,78 @@ class JobManager:
             self.release_source_for_job(job)
         return len(stale_jobs)
 
+    def cleanup_orphans(self, min_age_seconds: float = 60.0) -> int:
+        """启动时清理无归属的残留文件。
+
+        作业表只存在内存里，进程重启后所有历史 job 记录都没了，
+        uploads/outputs 里遗留的 .gguf 永远不会再被引用。这里按修改时间
+        过滤（跳过刚写入的文件，避免误删并行实例正在用的），把旧文件清掉。
+        """
+        now = time.time()
+        with self._lock:
+            referenced = set(self._src_refs.keys())
+        removed = 0
+        for d in (self.upload_dir, self.output_dir):
+            try:
+                entries = list(d.glob("*.gguf"))
+            except OSError:
+                continue
+            for path in entries:
+                if path in referenced:
+                    continue
+                try:
+                    if now - path.stat().st_mtime < min_age_seconds:
+                        continue      # 刚创建的文件可能属于另一个实例，留到下次
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    continue
+        return removed
+
+    def shutdown_cleanup(self) -> int:
+        """进程退出前终止运行中的量化进程，并删掉写了一半的输出文件。
+
+        SIGTERM 时 uvicorn 只等待 HTTP 请求处理完，后台量化线程是被直接
+        杀掉的。必须先把子进程真正收掉，再删输出：否则进程在退出前还会
+        创建/写完那个文件，清理等于白做（实测会留下 20 MB 半成品）。
+        """
+        active = [j for j in self.all() if j.state in ("queued", "running")]
+        procs = []
+        for job in active:
+            try:
+                job.request_cancel()          # terminate
+            except Exception:
+                pass
+            proc = getattr(job, "_proc", None)
+            if proc is not None and proc.poll() is None:
+                procs.append((job, proc))
+
+        deadline = time.time() + 5
+        for _job, proc in procs:              # 先给 SIGTERM 一点时间
+            try:
+                proc.wait(timeout=max(0.1, deadline - time.time()))
+            except Exception:
+                pass
+
+        for job, proc in procs:               # 还活着就强杀
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            except Exception:
+                pass
+
+        removed = 0
+        for job in active:
+            try:
+                if job.output_path.exists():
+                    job.output_path.unlink()
+                    removed += 1
+            except OSError:
+                pass
+            job.set_state("cancelled")
+        return removed
+
     def release_source_for_job(self, job: Job) -> bool:
         """幂等地释放某个作业持有的源文件引用，返回是否已无作业使用。"""
         with self._lock:
