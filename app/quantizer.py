@@ -199,7 +199,11 @@ class JobManager:
 
     def __init__(self, upload_dir: Path, output_dir: Path,
                  binary: str = "llama-quantize", max_concurrent: int = 1,
-                 jobs_ttl_seconds: float = 12 * 3600):
+                 jobs_ttl_seconds: float = 12 * 3600,
+                 delete_source_after_job: bool = False,
+                 auto_clean_outputs: bool = True):
+        self.delete_source_after_job = delete_source_after_job
+        self.auto_clean_outputs = auto_clean_outputs
         self.upload_dir = upload_dir
         self.output_dir = output_dir
         self.binary = binary
@@ -241,7 +245,10 @@ class JobManager:
     def prune_expired_jobs(self) -> int:
         """回收已结束作业的内存记录（避免长时间运行后作业表无限增长）。"""
         now = time.time()
-        if now - self._last_prune < 60:      # 节流，避免高频轮询反复遍历
+        ttl = self.jobs_ttl_seconds
+        # 节流避免高频轮询反复遍历；TTL 设得很短（测试/临时部署）时按 TTL 缩放
+        throttle = min(60.0, max(5.0, ttl / 4))
+        if now - self._last_prune < throttle:
             return 0
         self._last_prune = now
         ttl = self.jobs_ttl_seconds
@@ -254,7 +261,9 @@ class JobManager:
                 self._jobs.pop(job.id, None)
         # 锁外归还未释放的源文件引用，避免上传文件被永久占用
         for job in stale_jobs:
-            self.release_source_for_job(job)
+            self.release_source_for_job(job, delete_if_unused=False)
+        self._gc_uploads()
+        self._gc_outputs()
         return len(stale_jobs)
 
     def cleanup_orphans(self, min_age_seconds: float = 60.0) -> int:
@@ -329,15 +338,21 @@ class JobManager:
             job.set_state("cancelled")
         return removed
 
-    def release_source_for_job(self, job: Job) -> bool:
-        """幂等地释放某个作业持有的源文件引用，返回是否已无作业使用。"""
+    def release_source_for_job(self, job: Job, delete_if_unused: bool | None = None) -> bool:
+        """幂等地释放某个作业持有的源文件引用，返回是否已无作业使用。
+
+        delete_if_unused 为 None 时按实例配置决定是否连同源文件一起删除。
+        默认不删（保留源文件，允许用户用同一份上传再跑别的量化类型）。
+        """
+        if delete_if_unused is None:
+            delete_if_unused = self.delete_source_after_job
         with self._lock:
             if job._src_released:
                 return self._src_refs.get(job.upload_path, 0) == 0
             job._src_released = True
-        return self._release_source(job.upload_path)
+        return self._release_source(job.upload_path, delete_if_unused)
 
-    def _release_source(self, path: Path) -> bool:
+    def _release_source(self, path: Path, delete_if_unused: bool = True) -> bool:
         """归还源文件引用，返回是否已无作业使用（True 表示可安全删除）。"""
         with self._lock:
             n = self._src_refs.get(path, 0)
@@ -490,15 +505,68 @@ class JobManager:
             logger.warning("failed to remove output %s", job.output_path)
 
     def _cleanup_after_job(self, job: Job) -> None:
-        """作业结束后释放源文件引用；仅当没有其它作业共用时才删除上传文件。"""
-        if not self.release_source_for_job(job):
+        """作业结束后释放源文件引用。
+
+        默认保留源文件：用户常用同一份上传对比 q4/q5/q8，跑完一个就删掉会让
+        第二次量化直接 404（实测 474/476 次都被拒）。保留的源文件由 TTL
+        清理或用户手动删除回收；需要旧行为时设 DELETE_SOURCE_AFTER_JOB=1。
+        """
+        unused = self.release_source_for_job(job)
+        if not unused:
             job.append_log("源文件仍被其它作业使用，暂不删除。")
+            return
+        if not self.delete_source_after_job:
+            job.append_log("源文件已保留，可继续用于其它量化类型，或手动删除回收空间。")
             return
         try:
             if job.upload_path.exists():
                 job.upload_path.unlink()
         except OSError:
             logger.warning("failed to remove upload %s", job.upload_path)
+
+    def _gc_outputs(self) -> int:
+        """清理超时且已无作业归属的输出文件（作业记录回收后结果已不可访问）。"""
+        if not self.auto_clean_outputs:
+            return 0
+        now = time.time()
+        with self._lock:
+            owned = {j.output_path for j in self._jobs.values()}
+        removed = 0
+        try:
+            entries = list(self.output_dir.glob("*.gguf"))
+        except OSError:
+            return 0
+        for path in entries:
+            if path in owned:
+                continue
+            try:
+                if now - path.stat().st_mtime > self.jobs_ttl_seconds:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def _gc_uploads(self) -> int:
+        """清理超过 TTL 且无作业引用的上传文件（保留策略下的兜底回收）。"""
+        now = time.time()
+        removed = 0
+        with self._lock:
+            referenced = set(self._src_refs.keys())
+        try:
+            entries = list(self.upload_dir.glob("*.gguf"))
+        except OSError:
+            return 0
+        for path in entries:
+            if path in referenced:
+                continue
+            try:
+                if now - path.stat().st_mtime > self.jobs_ttl_seconds:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        return removed
 
 
 def sanitize_output_name(name: str, default_stem: str, max_len: int = 120) -> str:

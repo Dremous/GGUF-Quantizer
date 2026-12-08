@@ -15,6 +15,7 @@ API 概览：
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import os
@@ -52,6 +53,8 @@ MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "102400")) * 1024 * 1024
 CLEANUP_HOURS = float(os.environ.get("CLEANUP_HOURS", "12"))
 # JSON 接口（非上传）单个请求体上限：量化请求本身只有几百字节，64 KiB 足够
 JSON_BODY_LIMIT_BYTES = int(os.environ.get("JSON_BODY_LIMIT_KB", "64")) * 1024
+# 读取请求体时允许的最长“无数据间隔”：防止 slowloris 式的半开连接永远占着 fd
+READ_IDLE_TIMEOUT = float(os.environ.get("READ_IDLE_TIMEOUT_SEC", "30"))
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 # llama.cpp 版本：构建时把解析到的 bXXXX 发布标签写入该文件，供“关于”弹窗展示
 LLAMA_RELEASE_FILE = os.environ.get("LLAMA_RELEASE_FILE", "/opt/llama/RELEASE")
@@ -91,7 +94,14 @@ app = FastAPI(
     version="1.0.0",
 )
 
-manager = JobManager(UPLOAD_DIR, OUTPUT_DIR, binary=QUANT_BINARY)
+# 默认保留上传的源文件（同一份可反复量化不同精度），设 DELETE_SOURCE_AFTER_JOB=1 恢复“跑完即删”
+DELETE_SOURCE_AFTER_JOB = os.environ.get("DELETE_SOURCE_AFTER_JOB", "0") == "1"
+manager = JobManager(
+    UPLOAD_DIR, OUTPUT_DIR, binary=QUANT_BINARY,
+    jobs_ttl_seconds=CLEANUP_HOURS * 3600,
+    delete_source_after_job=DELETE_SOURCE_AFTER_JOB,
+    auto_clean_outputs=os.environ.get("AUTO_CLEAN_OUTPUTS", "1") == "1",
+)
 
 @app.on_event("startup")
 def _startup_cleanup_orphans() -> None:
@@ -108,6 +118,34 @@ def _shutdown_cleanup() -> None:
     if removed:
         print(f"[shutdown] 已清理 {removed} 个未完成的输出文件", flush=True)
 
+
+
+
+class _BodyReadTimeoutMiddleware:
+    """给“读请求体”这一层加空闲超时。
+
+    slowloris 式攻击（发完请求头就不发 body）会卡在框架的 body 解析里，
+    handler 里的超时根本没机会执行；必须在 ASGI 的 receive 层拦截：
+    超时后向应用回一个 http.disconnect，让解析协程立即退出、连接被释放。
+    """
+
+    def __init__(self, app, timeout: float = 30.0):
+        self.app = app
+        self.timeout = timeout
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            return await self.app(scope, receive, send)
+
+        async def timed_receive():
+            try:
+                return await asyncio.wait_for(receive(), timeout=self.timeout)
+            except asyncio.TimeoutError:
+                return {"type": "http.disconnect"}
+
+        return await self.app(scope, timed_receive, send)
+
+app.add_middleware(_BodyReadTimeoutMiddleware, timeout=READ_IDLE_TIMEOUT)
 
 # 前端静态资源（Vue/Vite 构建产物）
 app.mount("/assets", StaticFiles(directory=str(WEB_DIST / "assets")), name="assets")
@@ -128,6 +166,17 @@ def _require_quant_type(quant_type: str) -> str:
         status_code=400,
         detail=f"不支持的量化类型: {quant_type!r}。可选: {', '.join(QUANT_TYPES)}",
     )
+
+
+# 上传时的原始文件名，用于生成更像人话的默认输出名（存储名是 uuid.gguf）
+_ORIGINAL_NAMES: dict[str, str] = {}
+_ORIGINAL_NAMES_MAX = 500
+
+
+def _remember_name(upload_id: str, filename: str) -> None:
+    if len(_ORIGINAL_NAMES) >= _ORIGINAL_NAMES_MAX:
+        _ORIGINAL_NAMES.clear()
+    _ORIGINAL_NAMES[upload_id] = filename[:200]
 
 
 _UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -173,8 +222,18 @@ async def _read_json_object(request: Request) -> dict:
                 detail=f"请求体超过 {JSON_BODY_LIMIT_BYTES // 1024} KB 上限",
             )
     buf = bytearray()
+    stream = request.stream()
     try:
-        async for chunk in request.stream():
+        while True:
+            try:
+                chunk = await asyncio.wait_for(stream.__anext__(), timeout=READ_IDLE_TIMEOUT)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                raise HTTPException(
+                    status_code=408,
+                    detail=f"请求体读取超时（{READ_IDLE_TIMEOUT:.0f} 秒内没有收到数据）",
+                )
             buf.extend(chunk)
             if len(buf) > JSON_BODY_LIMIT_BYTES:
                 raise HTTPException(
@@ -218,25 +277,7 @@ def _get_job_or_404(job_id: str) -> Job:
 
 
 def _cleanup_expired() -> None:
-    """清理超时的上传文件（未进入量化的），释放空间。"""
-    now = time.time()
-    for f in UPLOAD_DIR.glob("*.gguf"):
-        try:
-            if manager.is_source_in_use(f):   # 被作业引用的源文件不能删
-                continue
-            if now - f.stat().st_mtime > CLEANUP_HOURS * 3600:
-                f.unlink()
-        except OSError:
-            pass
-    # 保留的量化结果也做同样清理（若开启了自动清理）
-    if os.environ.get("AUTO_CLEAN_OUTPUTS", "1") == "1":
-        for f in OUTPUT_DIR.glob("*.gguf"):
-            try:
-                if now - f.stat().st_mtime > CLEANUP_HOURS * 3600:
-                    f.unlink()
-            except OSError:
-                pass
-    # 回收已结束作业的内存记录（避免长时间运行后作业表无限增长）
+    """清理超时文件与已结束作业的内存记录（具体逻辑在 JobManager，内部有节流）。"""
     manager.prune_expired_jobs()
 
 
@@ -281,7 +322,15 @@ async def upload_file(file: UploadFile = File(...)) -> JSONResponse:
     try:
         with open(dest, "wb") as out:
             while True:
-                chunk = await file.read(1024 * 1024)
+                try:
+                    chunk = await asyncio.wait_for(
+                        file.read(1024 * 1024), timeout=READ_IDLE_TIMEOUT
+                    )
+                except asyncio.TimeoutError:
+                    raise HTTPException(
+                        status_code=408,
+                        detail=f"上传超时：{READ_IDLE_TIMEOUT:.0f} 秒内没有收到数据",
+                    )
                 if not chunk:
                     break
                 written += len(chunk)
@@ -313,6 +362,7 @@ async def upload_file(file: UploadFile = File(...)) -> JSONResponse:
         dest.unlink(missing_ok=True)
         raise
 
+    _remember_name(upload_id, file.filename)
     return JSONResponse(
         content={
             "upload_id": upload_id,
@@ -352,7 +402,9 @@ async def quantize(request: Request) -> JSONResponse:
             status_code=404, detail="上传文件不存在或已过期，请重新上传"
         )
 
-    stem = src.stem.replace("upload-", "")
+    orig = _ORIGINAL_NAMES.get(upload_id)
+    stem = Path(orig).stem if orig else src.stem.replace("upload-", "")
+    stem = stem[:120] or src.stem
     output_name = sanitize_output_name(
         output_name_req or generate_output_filename(stem, quant_type),
         generate_output_filename(stem, quant_type),
@@ -373,6 +425,8 @@ async def quantize(request: Request) -> JSONResponse:
 
 @app.get("/api/jobs/{job_id}")
 def job_status(job_id: str, offset: int = 0) -> JSONResponse:
+    # 查询作业时顺带做一次过期回收（内部有节流），前端轮询即可驱动清理
+    manager.prune_expired_jobs()
     job = _get_job_or_404(job_id)
     new_log, total = job.snapshot_log(offset)
     return JSONResponse(
@@ -417,7 +471,7 @@ def delete_job_files(job_id: str) -> JSONResponse:
             job.output_path.unlink()
     except OSError:
         pass
-    if manager.release_source_for_job(job):
+    if manager.release_source_for_job(job, delete_if_unused=True):
         try:
             if job.upload_path.exists():
                 freed += job.upload_path.stat().st_size
@@ -451,10 +505,12 @@ def delete_upload(upload_id: str) -> JSONResponse:
         raise HTTPException(status_code=409, detail="该文件正被作业使用，无法删除")
     if src.exists():
         src.unlink(missing_ok=True)
+    _ORIGINAL_NAMES.pop(upload_id, None)
     return JSONResponse(content={"deleted": True})
 
 
 # 前端单页
 @app.get("/")
+@app.get("/index.html")
 def index() -> FileResponse:
     return FileResponse(str(WEB_DIST / "index.html"))

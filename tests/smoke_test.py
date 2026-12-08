@@ -123,8 +123,11 @@ check("job log captured", len(client.get(f"/api/jobs/{job_id}").json()["log"]) >
 r = client.get(f"/api/jobs/{job_id}/download")
 check("download ok", r.status_code == 200 and r.headers.get("content-disposition", "").endswith("out.gguf\""))
 
-# 9. 上传文件已清理
-check("upload cleaned after job", not (main_mod.UPLOAD_DIR / f"{up['upload_id']}.gguf").exists())
+# 9. 默认保留源文件（可用同一份上传再跑别的类型），手动删除才回收
+src_path = main_mod.UPLOAD_DIR / f"{up['upload_id']}.gguf"
+check("作业完成后源文件默认保留", src_path.exists())
+client.post(f"/api/uploads/{up['upload_id']}/delete")
+check("手动删除后源文件被回收", not src_path.exists())
 
 
 def run_job(upload_id, **kw):
@@ -217,6 +220,18 @@ old.write_bytes(make_gguf())
 _os.utime(old, (time.time() - 3600, time.time() - 3600))
 m = JobManager(orphan_dir, orphan_dir)
 check("启动 GC 清理超过 60s 的孤儿文件", m.cleanup_orphans() == 1 and not old.exists())
+
+# 9b. 同一份上传可连跑两种量化（不需要重新上传）
+up_multi = client.post("/api/upload", files={"file": ("multi.gguf", make_gguf(), "application/octet-stream")}).json()
+r1 = run_job(up_multi["upload_id"], quant_type="q4_K_M")
+r2 = run_job(up_multi["upload_id"], quant_type="q8_0")
+check("同一上传可连续量化两种类型",
+      r1["state"] == "done" and r2["state"] == "done",
+      f"{r1['state']}/{r2['state']} {r2.get('error')}")
+
+# 9c. 默认输出名用上传时的原始文件名，而不是 uuid
+check("默认输出名带原始文件名",
+      r1["output_name"].startswith("multi-"), r1["output_name"])
 
 print("\n==== RESULT:", "ALL PASS" if not failures else f"FAILURES: {failures}", "====")
 sys.exit(1 if failures else 0)
