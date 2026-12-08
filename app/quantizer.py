@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 import uuid
 from pathlib import Path
 
@@ -168,6 +169,13 @@ class Job:
     def set_state(self, state: str, progress: int | None = None,
                   error: str | None = None) -> None:
         with self._lock:
+            # 终态保护：cancelled 之后不允许再被 running 覆盖。
+            # 取消与 worker 启动存在窗口，实测 1000 轮里有 5 次取消后又被置为
+            # running，导致随后的 delete 被判成"作业进行中"返回 409。
+            if self.state == JobState.CANCELLED and state in (
+                JobState.QUEUED, JobState.RUNNING
+            ):
+                return
             self.state = state
             if progress is not None:
                 self.progress = progress
@@ -210,8 +218,18 @@ class JobManager:
         self.max_concurrent = max_concurrent
         self.jobs_ttl_seconds = jobs_ttl_seconds
         self._jobs: dict[str, Job] = {}
-        self._sem = threading.Semaphore(max_concurrent)
         self._lock = threading.Lock()
+        # 固定 worker 池 + 待执行队列。旧实现每次 start() 都新建线程并阻塞在
+        # Semaphore 上，1000 次提交后线程数涨到 555（取消的作业线程仍占着）。
+        # 现在线程数恒等于并发上限，作业只在队列里排队。
+        self._queue: deque[str] = deque()
+        self._cv = threading.Condition(self._lock)
+        self._stopping = False
+        self._workers: list[threading.Thread] = []
+        for i in range(max(1, max_concurrent)):
+            t = threading.Thread(target=self._worker, daemon=True, name=f"quant-worker-{i}")
+            t.start()
+            self._workers.append(t)
         # 源上传文件引用计数：同一 upload 可被多个作业共用，
         # 只有最后一个使用它的作业结束后才删除，避免排队作业找不到源文件。
         self._src_refs: dict[Path, int] = {}
@@ -365,37 +383,50 @@ class JobManager:
             return False
 
     def start(self, job: Job) -> None:
-        """启动作业：立即排队，交给线程池执行。"""
+        """启动作业：入队，由固定 worker 池取走执行。"""
         self.register(job)
-        threading.Thread(
-            target=self._run_wrapper, args=(job,), daemon=True, name=f"quant-{job.id}"
-        ).start()
+        with self._cv:
+            self._queue.append(job.id)
+            self._cv.notify()
+
+    def _worker(self) -> None:
+        while True:
+            with self._cv:
+                while not self._queue and not self._stopping:
+                    self._cv.wait()
+                if self._stopping and not self._queue:
+                    return
+                job = self._jobs.get(self._queue.popleft())
+            # 队列里的作业可能已被取消/清理，跳过即可
+            if job is None or job.state != JobState.QUEUED:
+                continue
+            self._run_wrapper(job)
 
     def _run_wrapper(self, job: Job) -> None:
-        with self._sem:
+        try:
             if job.cancel_requested or job.state == JobState.CANCELLED:
                 job.set_state(JobState.CANCELLED)
-                self._cleanup_after_job(job)
                 return
-            try:
-                self._check_space(job)
-                job.set_state(JobState.RUNNING, progress=0)
-                self._run_quantize(job)
-            except (QuantizeError, OSError) as exc:
-                if job.cancel_requested:
-                    # 取消导致的进程非零退出不算错误，按取消收尾
-                    job.append_log("作业已被取消。")
-                    job.set_state(JobState.CANCELLED)
-                else:
-                    job.set_state(JobState.ERROR, error=str(exc))
-                    job.append_log(f"[error] {exc}")
-                    logger.exception("quantization failed for job %s", job.id)
-            except Exception as exc:  # noqa: BLE001 - 兜底，避免线程静默死亡
-                job.set_state(JobState.ERROR, error=f"内部错误: {exc}")
-                job.append_log(f"[error] 内部错误: {exc}")
-                logger.exception("unexpected failure for job %s", job.id)
-            finally:
-                self._cleanup_after_job(job)
+            self._check_space(job)
+            job.set_state(JobState.RUNNING, progress=0)
+            self._run_quantize(job)
+        except (QuantizeError, OSError) as exc:
+            if job.cancel_requested:
+                # 取消导致的进程非零退出不算错误，按取消收尾
+                job.append_log("作业已被取消。")
+                job.set_state(JobState.CANCELLED)
+            else:
+                job.set_state(JobState.ERROR, error=str(exc))
+                job.append_log(f"[error] {exc}")
+                # 维度不对齐、类型不支持这类属于预期内的业务失败，只记一行；
+                # 打完整堆栈会让日志在批量失败时迅速膨胀（35 类型遍历 = 24 个 traceback）
+                logger.warning("job %s failed: %s", job.id, exc)
+        except Exception as exc:  # noqa: BLE001 - 兜底，避免线程静默死亡
+            job.set_state(JobState.ERROR, error=f"内部错误: {exc}")
+            job.append_log(f"[error] 内部错误: {exc}")
+            logger.exception("unexpected failure for job %s", job.id)
+        finally:
+            self._cleanup_after_job(job)
 
     def _check_space(self, job: Job) -> None:
         # 估算 + 余量：小模型/大词表模型的实际比例会明显高于经验值，

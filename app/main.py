@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -28,7 +29,13 @@ from pathlib import Path
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
+
+try:                      # Linux/容器环境用它做单实例锁；Windows 没有 fcntl
+    import fcntl
+except ImportError:       # pragma: no cover
+    fcntl = None
 
 from quantizer import (
     DEFAULT_QUANT_TYPE,
@@ -103,10 +110,37 @@ manager = JobManager(
     auto_clean_outputs=os.environ.get("AUTO_CLEAN_OUTPUTS", "1") == "1",
 )
 
+_INSTANCE_LOCK_FD = None
+
+
+def _acquire_instance_lock() -> bool:
+    """尝试独占 DATA_DIR。拿到锁才允许做启动清理。
+
+    多实例共享同一数据目录时（docker compose scale 2、多个副本挂同一个卷），
+    每个实例的作业表都是空的，启动清理会把**别的实例**正在用的上传/输出
+    一起删掉（实测：第二个实例启动即删掉第一个实例的 uploads+outputs）。
+    """
+    global _INSTANCE_LOCK_FD
+    if fcntl is None:
+        return True
+    try:
+        fd = os.open(str(DATA_DIR / ".instance.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _INSTANCE_LOCK_FD = fd
+        return True
+    except OSError:
+        return False
+
+
 @app.on_event("startup")
 def _startup_cleanup_orphans() -> None:
     """重启后清理上一轮进程遗留的上传/输出文件（作业状态不持久化）。"""
-    removed = manager.cleanup_orphans()
+    if not _acquire_instance_lock():
+        print("[startup] 检测到另一个实例正在使用同一数据目录，跳过残留清理", flush=True)
+        return
+    # 已拿到实例锁（独占数据目录），不存在“删掉别的实例正在写”的风险，
+    # 因此不再需要按修改时间放行；否则容器反复重启会一轮轮累积残留（实测 10 次重启攒了 30 个输出）
+    removed = manager.cleanup_orphans(min_age_seconds=0)
     if removed:
         print(f"[startup] 已清理 {removed} 个无归属残留文件", flush=True)
 
@@ -154,6 +188,15 @@ app.mount("/assets", StaticFiles(directory=str(WEB_DIST / "assets")), name="asse
 # ---------------------------------------------------------------------------
 # 工具函数
 # ---------------------------------------------------------------------------
+def _ensure_dirs() -> None:
+    """确保上传/输出目录存在（被外部误删时自愈，不必重启容器）。"""
+    for d in (UPLOAD_DIR, OUTPUT_DIR):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+
 def _require_quant_type(quant_type: str) -> str:
     """校验量化类型：允许大小写混写（llama-quantize 本身不区分大小写）。"""
     q = (quant_type or "").strip()
@@ -171,6 +214,24 @@ def _require_quant_type(quant_type: str) -> str:
 # 上传时的原始文件名，用于生成更像人话的默认输出名（存储名是 uuid.gguf）
 _ORIGINAL_NAMES: dict[str, str] = {}
 _ORIGINAL_NAMES_MAX = 500
+
+# 正在下载的作业计数：下载途中被 delete 会把文件删掉，客户端拿到的是截断文件
+_DL_USERS: dict[str, int] = {}
+_DL_GUARD = threading.Lock()
+
+
+def _dl_inc(job_id: str) -> None:
+    with _DL_GUARD:
+        _DL_USERS[job_id] = _DL_USERS.get(job_id, 0) + 1
+
+
+def _dl_dec(job_id: str) -> None:
+    with _DL_GUARD:
+        n = _DL_USERS.get(job_id, 0) - 1
+        if n <= 0:
+            _DL_USERS.pop(job_id, None)
+        else:
+            _DL_USERS[job_id] = n
 
 
 def _remember_name(upload_id: str, filename: str) -> None:
@@ -287,12 +348,17 @@ def _cleanup_expired() -> None:
 @app.get("/api/health")
 def health() -> dict:
     _cleanup_expired()
+    _ensure_dirs()
+    try:
+        free = shutil.disk_usage(OUTPUT_DIR).free
+    except OSError:
+        free = 0        # 目录不可用时降级为 0，而不是把健康检查打成 500
     return {
         "status": "ok",
         "version": APP_VERSION,
         "llama_cpp_version": LLAMA_CPP_VERSION,
         "quant_binary": QUANT_BINARY,
-        "disk_free_gib": round(shutil.disk_usage(OUTPUT_DIR).free / (1 << 30), 2),
+        "disk_free_gib": round(free / (1 << 30), 2),
         "active_jobs": sum(
             1 for j in manager.all() if j.state in ("queued", "running")
         ),
@@ -310,6 +376,7 @@ def list_quant_types() -> dict:
 
 @app.post("/api/upload")
 async def upload_file(file: UploadFile = File(...)) -> JSONResponse:
+    _ensure_dirs()
     if not file.filename or not file.filename.lower().endswith(".gguf"):
         raise HTTPException(status_code=400, detail="仅接受 .gguf 文件")
     if len(file.filename) > 255:          # 仅用于回显，过长无意义且会污染日志
@@ -385,6 +452,7 @@ def _require_str(data: dict, key: str, default=None) -> str | None:
 @app.post("/api/quantize")
 async def quantize(request: Request) -> JSONResponse:
     data = await _read_json_object(request)
+    _ensure_dirs()
     upload_id = _require_str(data, "upload_id") or ""
     quant_type = _require_str(data, "quant_type", DEFAULT_QUANT_TYPE) or DEFAULT_QUANT_TYPE
     output_name_req = _require_str(data, "output_name")
@@ -462,6 +530,8 @@ def delete_job_files(job_id: str) -> JSONResponse:
     job = _get_job_or_404(job_id)
     if job.state in ("queued", "running"):
         raise HTTPException(status_code=409, detail="作业进行中，请先取消再清理")
+    if _DL_USERS.get(job_id):
+        raise HTTPException(status_code=409, detail="该作业正在被下载，请稍后重试清理")
 
     # 删除量化结果；源上传文件要先归还引用，确认没有其它作业共用后才删
     freed = 0
@@ -471,13 +541,10 @@ def delete_job_files(job_id: str) -> JSONResponse:
             job.output_path.unlink()
     except OSError:
         pass
-    if manager.release_source_for_job(job, delete_if_unused=True):
-        try:
-            if job.upload_path.exists():
-                freed += job.upload_path.stat().st_size
-                job.upload_path.unlink()
-        except OSError:
-            pass
+    # 只释放引用，不删源文件：同一份上传可能还要跑别的量化类型，
+    # 删掉一个作业不该让剩余上传作废（实测会导致后续提交全部 404）。
+    # 源文件由 /api/uploads/{id}/delete 或 TTL 回收。
+    manager.release_source_for_job(job, delete_if_unused=False)
 
     manager.remove(job_id)
     return JSONResponse(
@@ -490,10 +557,12 @@ def download_job(job_id: str) -> FileResponse:
     job = _get_job_or_404(job_id)
     if job.state != "done" or not job.output_path.exists():
         raise HTTPException(status_code=404, detail="量化结果不可用（作业未完成或文件已清理）")
+    _dl_inc(job.id)
     return FileResponse(
         job.output_path,
         filename=job.output_filename,
         media_type="application/octet-stream",
+        background=BackgroundTask(_dl_dec, job.id),
     )
 
 
